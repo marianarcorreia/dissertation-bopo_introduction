@@ -61,9 +61,9 @@ import optuna
 
 from src.train import train, expand_representations, BATCHING_REPRESENTATIONS, REPRESENTATION_CHOICES, JM_DESIGN_CHOICES
 from src.utils import open_dashboard, generate_fixed_splits
+from run_metrics import parse_args as metrics_args, run as run_metrics
 
 BATCHING_DATASET = Path("data/batching/batching_dataset.json")
-
 
 # ── CLI ───────────────────────────────────────────────────────────────────────
 
@@ -356,6 +356,23 @@ def tune_representation(rep: str, args: argparse.Namespace) -> Dict:
         trial.set_user_attr("best_difference", summary.get("best_difference"))
         trial.set_user_attr("total_runtime_sec", summary.get("total_runtime_sec"))
         trial.set_user_attr("best_val_avg_gap",  summary.get("best_validation_avg_gap"))
+        if summary.get("run_dir") and summary.get("best_model_path") and not args.smoke:
+            try:
+                models_file = os.path.join(os.path.dirname(summary["best_model_path"]), "model_params.json")
+                report = run_metrics(metrics_args([
+                    "--run-name", f"optuna_{rep}_trial_{trial.number}",
+                    "--models-file", models_file, 
+                    "--results", summary["run_dir"],
+                    "--folders", "val/instances",
+                    "--no-representation",
+                ]))
+                result = report["results"][0]["summary"]
+                for key in ("relative_error", "relative_error_lb", "scheduling_score",
+                            "makespan", "time_per_decision_ms"):
+                    trial.set_user_attr(f"metrics_{key}", result["metrics"][key].get("mean"))
+                trial.set_user_attr("metrics_feasibility_rate", result["feasibility_rate"])
+            except Exception as e:
+                print(f"[PARAM][{rep_upper}] Trial {trial.number} | metrics report failed: {e}")
         return q80
 
     print(
