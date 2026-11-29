@@ -1,17 +1,18 @@
 """Constraint checks and statistics for the FJSP with parallel batching (src/env_batching.py),
 mirroring src/batch_solver.py:check_schedule and the CP-SAT model's (B1)-(B7).
 
-The env records one entry per operation with "operation" = its position in the job (kappa)
-and "op_id" = its global id (the format batch_solver.check_schedule expects).
-metric_schedule() maps it to the shared metrics format ("operation" = global id, "position" =
-kappa); a decision schedules a whole batch, so violation rates are counted per "batch".
+The env and the CP-SAT solver (batch_solver.solve_batching) record one entry per operation with
+"operation" = its global id and "position" = its 0-based position in the job (kappa), the shared
+metrics format. metric_schedule() only converts old records that still carry "op_id" (where
+"operation" held kappa); a decision schedules a whole batch, so violation rates are counted per "batch".
 """
 from src.metrics.schedule import TOL, Completeness, Constraint, Eligibility, Precedence
 
 
 def metric_schedule(schedule):
-    return [dict(e, operation=int(e["op_id"]), position=int(e["operation"])) for e in schedule]
-
+    return [e if "position" in e else dict(e, operation=int(e["op_id"]), position=int(e["operation"]))
+            for e in schedule]
+    
 
 def _members(schedule, batch):
     return [r for r in schedule if r["batch"] == batch]

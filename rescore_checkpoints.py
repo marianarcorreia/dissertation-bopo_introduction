@@ -40,7 +40,7 @@ import torch
 ROOT = os.path.dirname(os.path.abspath(__file__))
 os.chdir(ROOT)
 sys.path.insert(0, ROOT)
-from src.train import _resolve_representation_modules
+from src.train import _resolve_representation_modules, agent_kwargs_from_param
 from src.utils.validation_utils import load_fixed_dataset, run_validation
 
 OUT_DIR = os.path.join("results", "rescore")
@@ -89,8 +89,7 @@ for run in runs:
     gnn_type = summary.get("gnn_type") or params.get("gnn_type", "gat")
     rep, env_cls, bopo_cls = _resolve_representation_modules(rep)
     mask_option, sel_k = params["mask_option"], params["sel_k"]
-    jm_design = params.get("jm_design", "baseline")
-    jm_kwargs = {} if jm_design == "baseline" else {"jm_design": jm_design}
+    jm_kwargs, agent_kwargs = agent_kwargs_from_param(params, rep)
 
     if not args.no_heuristic and (rep, mask_option, sel_k) not in heuristics_done:
         heuristics_done.add((rep, mask_option, sel_k))
@@ -104,11 +103,12 @@ for run in runs:
 
     env = env_cls(splits["val"], mask_option, sel_k, **jm_kwargs)
     metadata = env.reset().metadata()
+    # architecture the checkpoint was trained with (see train.py:agent_kwargs_from_param)
     agent = bopo_cls(1e-3, env, metadata, params["hidden_channels"], params["num_layers"], params["heads"],
-                     gnn_type=gnn_type, **jm_kwargs)
+                     gnn_type=gnn_type, **agent_kwargs)
     with torch.no_grad():  # materialize lazy Linear(-1) parameters before loading weights
         agent.select_action(env.reset(sel_index=0), 2, 0)
-    agent.load(ckpt)
+    agent.load(ckpt, strict=True)
 
     row = {
         "run_name": run,

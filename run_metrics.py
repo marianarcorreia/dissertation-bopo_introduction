@@ -33,7 +33,7 @@ from src.metrics.evaluate import evaluate_agent, summarize
 from src.metrics.references import load_instances, solve_missing_references
 from src.metrics.report import HEADLINE_HEADER, fmt, headline_row, markdown_table, plot_metric_bars
 from src.metrics.statistics import compare, required_sample_size
-from src.train import MODEL_VERSION, _resolve_representation_modules
+from src.train import _resolve_representation_modules, BATCHING_REPRESENTATIONS, agent_kwargs_from_param
 
 
 def parse_args(argv=None):
@@ -51,7 +51,7 @@ def parse_args(argv=None):
     p.add_argument("--in-distribution-folder", default=None,
                    help="Folder whose sizes match training, the baseline for generalization (default: first folder).")
     p.add_argument("--results", nargs="+", default=None,
-                   help="Training results folders to compare; each one's best_model_path(run_sumary.json) is evaluated.")
+                   help="Training results folders to compare; each one's best_model_path(run_summary.json) is evaluated.")
     p.add_argument("--train-jobs", nargs=2, type=int, default=[8, 10], help="Training range of jobs (min max).")
     p.add_argument("--train-machines", nargs=2, type=int, default=[5, 10], help="Training range of machines (min max).")
     p.add_argument("--limit", type=int, default=None, help="Evaluate at most this many instances per folder.")
@@ -74,18 +74,14 @@ def git_info():
             "commit": git("rev-parse", "--short", "HEAD"),
             "dirty": bool(git("status", "--porcelain", "--untracked-files=no"))}
 
-
 def load_agent(param, models_dir, instances):
     rep, EnvClass, BOPOClass = _resolve_representation_modules(param.get("representation", "oo"))
-    jm_design = param.get("jm_design", "baseline")
-    jm_kwargs = {} if jm_design == "baseline" else {"jm_design": jm_design}
-    env = EnvClass(instances, param["mask_option"], param["sel_k"], **jm_kwargs)
+    env_kwargs, agent_kwargs = agent_kwargs_from_param(param, rep)
+    env = EnvClass(instances, param["mask_option"], param["sel_k"], **env_kwargs)
     metadata = env.reset().metadata()
     agent = BOPOClass(0.001, env, metadata, param["hidden_channels"], param["num_layers"], param["heads"],
-                      gnn_type=param.get("gnn_type", "gat"),
-                      # checkpoints from before MODEL_VERSION 2 use the original GAT architecture
-                      gat_legacy=param.get("model_version", 1) < MODEL_VERSION, **jm_kwargs)
-    agent.load(os.path.join(models_dir, param["name"]))
+                      gnn_type=param.get("gnn_type", "gat"), **agent_kwargs)
+    agent.load(os.path.join(models_dir, param["name"]), strict=True)
     agent.policy.eval()
     return rep, env, agent
 
@@ -103,6 +99,7 @@ def models_from_results(dirs):
             raise ValueError(f"No best_model_path in {d}/run_summary.json")
         runs[os.path.basename(path)] = os.path.basename(os.path.normpath(d))
     return runs 
+
 def _unique_path(path):
     if not os.path.exists(path):
         return path
@@ -118,6 +115,9 @@ def run(args):
         args.models = (args.models or []) + list(runs)
     if args.models:
         params = [p for p in params if p["name"] in set(args.models)]
+        dup = [n for n in set(args.models) if sum(p["name"] == n for p in params) > 1]
+        if dup:
+            raise ValueError(f"Duplicate models in {args.models_file}: {sorted(dup)}")
         missing = set(args.models) - {p["name"] for p in params}
         if missing:
             raise ValueError(f"Not in {args.models_file}: {sorted(missing)}")
@@ -142,6 +142,12 @@ def run(args):
             for folder, instances in folders.items():
                 if not instances:
                     continue
+                batching_model = param.get("representation") in BATCHING_REPRESENTATIONS
+                batching_data = all("family" in i for i in instances)
+                if batching_model != batching_data:
+                    print(f"[METRICS] skip {param['name']} on {folder}: model/instance kind mismatch")
+                    continue
+
                 rep, env, agent = load_agent(param, models_dir, instances)
                 print(f"[METRICS] {param['name']} ({rep}) on {folder} ...")
                 rows, repr_summary = evaluate_agent(agent, env, instances, rep,

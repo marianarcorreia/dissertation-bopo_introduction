@@ -1,5 +1,5 @@
 import contextlib
-from typing import Optional
+from typing import Optional, Literal, overload
 import torch
 import torch.nn as nn
 from torch_geometric.nn import Linear, to_hetero #camadas do GNN
@@ -35,16 +35,16 @@ else:
 #maquina->operação candidata. Sem baseline/valor de estado, porque a loss do BOPO (SROLoss)
 #compara diretamente a log-likelihood de trajetórias completas, em vez de usar uma vantagem.
 class ActorModel(torch.nn.Module):
-    def __init__(self, hidden_channels, out_channels, metadata, num_layers = 2, heads = 3, gnn_type = 'gat', gat_legacy = False):
+    def __init__(self, hidden_channels, out_channels, metadata, num_layers = 2, heads = 3, gnn_type = 'gat', gat_legacy = False, conv_legacy = False):
         super().__init__()
         _dbg(1, f"  ActorModel.__init__ | hidden={hidden_channels} | layers={num_layers} | heads={heads} | gnn_type={gnn_type}")
         #modelo gnn homogeneo, apenas processa um tipo de no e de aresta
         if gnn_type == 'gat':
             self.gnn = GAT(hidden_channels, out_channels, num_layers=num_layers, heads=heads, legacy=gat_legacy)
         elif gnn_type == 'gin':
-            self.gnn = GINModel(hidden_channels, out_channels, num_layers=num_layers, heads=heads)
+            self.gnn = GINModel(hidden_channels, out_channels, num_layers=num_layers, heads=heads, legacy=conv_legacy)
         elif gnn_type == 'transformer':
-            self.gnn = TransformerModel(hidden_channels, out_channels, num_layers=num_layers, heads=heads)
+            self.gnn = TransformerModel(hidden_channels, out_channels, num_layers=num_layers, heads=heads, legacy=conv_legacy)
         else:
             raise ValueError(f"Unknown gnn_type: {gnn_type!r} (expected 'gat', 'gin' or 'transformer')")
         #to_hetero converte o modelo homogeneo para um modelo heterogeneo
@@ -65,10 +65,11 @@ class ActorModel(torch.nn.Module):
 
 
 class Policy(nn.Module):
-    def __init__(self, metadata, hidden_channels=128, num_layers=2, heads = 3, gnn_type = 'gat', gat_legacy = False):
+    def __init__(self, metadata, hidden_channels=128, num_layers=2, heads = 3, gnn_type = 'gat', gat_legacy = False, conv_legacy = False):
         super(Policy, self).__init__()
         _dbg(1, f"Policy.__init__ | hidden={hidden_channels} | layers={num_layers} | heads={heads} | gnn_type={gnn_type}")
-        self.actor = ActorModel(hidden_channels, 32, metadata, num_layers, heads, gnn_type=gnn_type, gat_legacy=gat_legacy)
+        self.actor = ActorModel(hidden_channels, 32, metadata, num_layers, heads, gnn_type=gnn_type,
+                                gat_legacy=gat_legacy, conv_legacy=conv_legacy)
         self.metadata = metadata
         self.soft = torch.nn.Softmax(dim=0)
 
@@ -145,7 +146,7 @@ class BOPO:
     def __init__(self, lr, env, metadata, hidden_channels=128, num_layers=2, heads=3,
                  B=16, K=8, use_greedy=True, gnn_type='gat',
                  logp_norm='mean', exclude_greedy_from_loss=True,
-                 memory_efficient=True, grad_chunk=256, gat_legacy=False):
+                 memory_efficient=True, grad_chunk=256, gat_legacy=False, conv_legacy=False):
         _dbg(1, f"BOPO.__init__ | lr={lr} | B={B} | K={K} | use_greedy={use_greedy} | hidden={hidden_channels} | layers={num_layers} | heads={heads} | gnn_type={gnn_type} | logp_norm={logp_norm} | exclude_greedy_from_loss={exclude_greedy_from_loss}")
 
         self.env = env
@@ -162,7 +163,8 @@ class BOPO:
         self.memory_efficient = memory_efficient
         self.grad_chunk = grad_chunk
 
-        self.policy = Policy(metadata, hidden_channels, num_layers, heads, gnn_type=gnn_type, gat_legacy=gat_legacy).to(device)
+        self.policy = Policy(metadata, hidden_channels, num_layers, heads, gnn_type=gnn_type,
+                             gat_legacy=gat_legacy, conv_legacy=conv_legacy).to(device)
         self.optimizer = torch.optim.Adam(self.policy.actor.parameters(), lr=lr)
 
     #inferência de uma única trajetória (usada por test_model/run_validation) - mantém a
@@ -178,6 +180,11 @@ class BOPO:
     #passo a passo mas fazendo UM forward pass do GNN em batch por passo (uma cópia por
     #env.step, como o ambiente já suportava para uma única trajetória). O gradiente é
     #mantido ao longo de todo o rollout - a SROLoss usa diretamente estas log-probs.
+    @overload
+    def sample_group(self, instance_index, record: Literal[False] = False) -> tuple[torch.Tensor, torch.Tensor, int, dict]: ...
+    @overload
+    def sample_group(self, instance_index, record: Literal[True]) -> tuple[torch.Tensor, torch.Tensor, int, dict, list, list[int]]: ...
+    
     def sample_group(self, instance_index, record=False):
         """record=True: sampled without gradients; also returns, per rollout, the list of
         (normalised state, chosen action) needed to recompute the log-probs later."""
@@ -298,7 +305,7 @@ class BOPO:
     #compatível com checkpoints antigos do PPO: estes guardavam pesos de actor.* e critic.*;
     #aqui só existe actor.*, por isso as chaves critic.* ficam em unexpected_keys e são
     #ignoradas, enquanto os pesos do actor (mesma arquitetura) continuam a carregar normalmente.
-    def load(self, checkpoint_path):
+    def load(self, checkpoint_path, strict=False):
         try:
             state_dict = torch.load(
                 checkpoint_path,
@@ -311,7 +318,14 @@ class BOPO:
             state_dict = state_dict["state_dict"]
 
         compatible_state, missing_keys, unexpected_keys, shape_mismatch_keys = self._build_compatible_state_dict(state_dict)
-
+        real_unexpected = [k for k in unexpected_keys if not k.startswith("critic.")]
+        if strict and (missing_keys or real_unexpected or shape_mismatch_keys):
+            raise RuntimeError(
+                f"Checkpoint {checkpoint_path} does not match this model: "
+                f"missing={len(missing_keys)} unexpected={len(real_unexpected)} "
+                f"shape_mismatch={len(shape_mismatch_keys)} | "
+                f"e.g. missing {missing_keys[:3]}, unexpected {real_unexpected[:3]}, "
+                f"shape {shape_mismatch_keys[:2]}")
         self.policy.load_state_dict(compatible_state, strict=False)
 
         if missing_keys or unexpected_keys or shape_mismatch_keys:

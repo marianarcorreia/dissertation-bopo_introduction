@@ -41,8 +41,10 @@ parser.add_argument("--mask-option", type=int, default=1)
 parser.add_argument("--logp-norm", default="mean", choices=["mean", "sum"])
 parser.add_argument("--greedy-in-loss", action="store_true",
                     help="Keep the greedy rollout in the preference pairs (pre-fix behavior).")
-parser.add_argument("--jm-design", default="baseline", choices=["baseline", "edges", "attn"],
-                    help="ojm-based only: job-machine action edge design (see src/env.py:FJSSPEnv.JM_DESIGNS).")
+parser.add_argument("--jm-design", default="auto", choices=["auto", "baseline", "edges", "attn"],
+                    help="ojm-based only: job-machine action edge design (see src/env.py:FJSSPEnv.JM_DESIGNS). "
+                         "'auto' = 'edges' for ojm and the batching representations (which only accept "
+                         "'edges'/'attn'), 'baseline' for oo/om.")
 parser.add_argument("--lr", type=float, default=0.0005)
 parser.add_argument("--max-episodes", type=int, default=400)
 parser.add_argument("--validation-size", type=int, default=40)

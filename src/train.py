@@ -1,4 +1,5 @@
 import math
+import json
 import os
 import shutil
 import sys
@@ -8,7 +9,6 @@ if __package__ is None or __package__ == "":
 
 from src.generator import generate_instance_list #gerador de instancia sinteticas
 from src.parsedata import get_data, parse #parce de ficheiros de benchmark
-import json #para ler ficheiros de configuração e resultados
 # Load PyTorch dynamically so static analysis does not require the optional
 # dependency to be installed in the interpreter used to inspect this module.
 torch = importlib.import_module("torch")
@@ -38,16 +38,40 @@ OJM_BASED_REPRESENTATIONS = ("ojm",) + BATCHING_REPRESENTATIONS
 JM_DESIGN_CHOICES = ("auto", "baseline", "edges", "attn")
 # Version of the actor architecture written into model_params (see GAT(legacy=...)):
 # entries without it were trained with the original 8-dim, no-inter-layer-activation GAT.
-MODEL_VERSION = 2
+MODEL_VERSION = 3
 
 
 def resolve_jm_design(jm_design, representation):
     """None/'auto' -> 'edges' for the ojm-based representations (action-edge features
     rebuilt after every decision with one fixed column layout, see
-    FJSSPEnv._refresh_jm_edges) and 'baseline' for oo/om, which have no job-machine edges."""
+    FJSSPEnv._refresh_jm_edges) and 'baseline' for oo/om, which have no job-machine edges.
+    The batching representations only run with 'edges' or 'attn' (see _FJSPBatchEnv.__init__);
+    checked here too so a bad call fails before the run folder is created."""
+    rep = representation.lower().strip()
     if jm_design in (None, "auto"):
-        return "edges" if representation.lower().strip() in OJM_BASED_REPRESENTATIONS else "baseline"
+        return "edges" if rep in OJM_BASED_REPRESENTATIONS else "baseline"
+    if rep in BATCHING_REPRESENTATIONS and jm_design not in ("edges", "attn"):
+        raise ValueError(f"{rep}: batching representations need jm_design 'edges' or 'attn', got {jm_design!r}")
     return jm_design
+
+
+def agent_kwargs_from_param(param, representation=None):
+    """How to rebuild a saved model (a candidate_models/model_params.json entry): returns
+    (env_kwargs, agent_kwargs). Shared by test_model, run_metrics.load_agent and
+    rescore_checkpoints, so the jm_design rule and the model_version -> architecture
+    mapping live in one place:
+      model_version < 2 -> original GAT, < 3 -> original GIN/Transformer (8-dim input projection).
+    Batching models trained with jm_design='baseline' never saw the batching features
+    and are refused (they would also miss the job->machine relation's weights)."""
+    rep = (representation or param.get("representation", "oo")).lower().strip()
+    jm_design = param.get("jm_design") or "baseline"
+    if rep in BATCHING_REPRESENTATIONS and jm_design not in ("edges", "attn"):
+        raise ValueError(f"{param.get('name', '?')}: batching model trained with jm_design={jm_design!r} "
+                         "(batching never shown to it) - retrain it with 'edges'")
+    env_kwargs = {} if jm_design == "baseline" else {"jm_design": jm_design}
+    version = param.get("model_version") or 1
+    agent_kwargs = dict(env_kwargs, gat_legacy=version < 2, conv_legacy=version < 3)
+    return env_kwargs, agent_kwargs
 
 
 def expand_representations(values):
@@ -136,8 +160,8 @@ def evaluate_step_metrics(agent, env, instances, representation):
     return out
 
 
-def train(max_episodes = 100,new_freq=500, n_cases = 100, mask_option=0, sel_k=100, B=64, K=16, use_greedy=True,lr=0.0005, hidden_channels=128,num_layers = 3, heads = 3,j_max = 10, j_min = 8, m_max = 10, m_min = 5, op_max = 6, max_processing = 100,
-         checkpoint_smooth_window=3, warm_start_steps=200, lr_min_ratio=0.2, seed=42, logp_norm="mean", exclude_greedy_from_loss=False, jm_design=None, representation="oo", gnn_type="gat", validation_freq=20, validation_size=20, dbg_fn=None, run_name="train_run",
+def train(max_episodes = 100,new_freq=500, n_cases = 100, mask_option=1, sel_k=1, B=64, K=16, use_greedy=True,lr=0.0005, hidden_channels=128,num_layers = 3, heads = 3,j_max = 10, j_min = 8, m_max = 10, m_min = 5, op_max = 6, max_processing = 100,
+         checkpoint_smooth_window=3, warm_start_steps=200, lr_min_ratio=0.2, seed=42, logp_norm="mean", exclude_greedy_from_loss=False, jm_design=None, representation="ojm", gnn_type="gat", validation_freq=20, validation_size=20, test_size=None, batching_dataset="data/batching/batching_dataset.json", dbg_fn=None, run_name="train_run",
          step_metrics_size=0):
     # step_metrics_size > 0: after every BOPO step, evaluate the policy with every src/metrics
     # metric on the first step_metrics_size validation instances (the same ones every step) and
@@ -177,13 +201,12 @@ def train(max_episodes = 100,new_freq=500, n_cases = 100, mask_option=0, sel_k=1
     print(f"[TRAIN] Output run folder: {output_manager.run_dir}")
     run_start_time = time.time()
     if batching:
-        validation_set, test_set = load_batching_splits(validation_size, validation_size)
+        validation_set, test_set = load_batching_splits(validation_size, test_size or validation_size, path=batching_dataset)
     else:
         validation_set = build_validation_dataset(sample_size=validation_size, dbg_fn=_dbg)
         test_set = get_test_dataset(sample_size=validation_size, dbg_fn=_dbg)
     print(f"[TRAIN] Validation config | every={validation_freq} steps | instances={len(validation_set)} (representative subset)")
     _dbg(1, f"Loaded validation set from val/instances + val/solutions: {len(validation_set)} instance(s)")
-
     #ambiente de validação e extrai o metadata (informação sobre o ambiente, como número de jobs, máquinas, etc.)
     val_env = EnvClass(validation_set, mask_option, sel_k, **jm_kwargs)
     s = val_env.reset()
@@ -330,11 +353,16 @@ def train(max_episodes = 100,new_freq=500, n_cases = 100, mask_option=0, sel_k=1
                 improvement = 0.0 if np.isinf(best_avg_gap) else best_avg_gap - smoothed_avg_gap
                 best_difference = max(best_difference, float(improvement))
                 best_avg_gap = smoothed_avg_gap
-
-                name = str(int(random.uniform(10**10, 10**15)))
-                print(f"[TRAIN] Validation improved | smoothed_avg_gap={best_avg_gap:.4f} (raw={validation_avg_gap:.4f}) | saving candidate: {name}.pth")
+                
                 with open('candidate_models/model_params.json', 'r') as infile:
                     model_params = json.load(infile)
+                _sysrand = random.SystemRandom()
+                while True:
+                    name = str(_sysrand.randint(10**10, 10**15))
+                    if not os.path.exists(os.path.join("candidate_models", name + ".pth")):
+                        break
+                print(f"[TRAIN] Validation improved | smoothed_avg_gap={best_avg_gap:.4f} (raw={validation_avg_gap:.4f}) | saving candidate: {name}.pth")
+
 
                 model_params.append({
                     "name": name + ".pth",
@@ -458,7 +486,9 @@ def train(max_episodes = 100,new_freq=500, n_cases = 100, mask_option=0, sel_k=1
     output_manager.save_run_summary(summary)
     output_manager.log("Training ended. Validation history and plots updated.", tag="TRAIN")
 
-    return best_difference
+    # the run summary (it includes best_difference, which this used to return, plus run_dir and
+    # best_model_path), so callers such as main.run_train_test know exactly which checkpoint this run saved
+    return summary
 
 def is_batching_instance_file(filename):
     """Batching instances are JSON dicts (src/batch_generator.py); plain FJSP ones are .fjs text."""
@@ -479,7 +509,6 @@ def load_test_instance(file_path):
 
 
 def test_model(model_name, folder, filename, models_file="models/model_params.json", representation="oo"):
-
     start_time = [time.time()]
     folder_path = folder
     file_path = os.path.join(folder_path, filename)
@@ -510,16 +539,13 @@ def test_model(model_name, folder, filename, models_file="models/model_params.js
             # metadata must come from an env built with this model's own mask_option/sel_k —
             # those change the graph's feature dimensions, so reusing metadata from a
             # differently-configured env produces mismatched GNN layer shapes at load time.
-            jm_design = param.get("jm_design", "baseline")
-            jm_kwargs = {} if jm_design == "baseline" else {"jm_design": jm_design}
-            test_env = ModelEnvClass(test_instances, param["mask_option"], param["sel_k"], **jm_kwargs)
+            env_kwargs, agent_kwargs = agent_kwargs_from_param(param, model_rep)
+            test_env = ModelEnvClass(test_instances, param["mask_option"], param["sel_k"], **env_kwargs)
             metadata = test_env.reset().metadata()
-            # checkpoints from before MODEL_VERSION 2 use the original GAT architecture
             t_ppo_agent = ModelBOPOClass(0.001, test_env, metadata, param["hidden_channels"], param["num_layers"], param["heads"],
-                                          gnn_type=param.get("gnn_type", "gat"),
-                                          gat_legacy=param.get("model_version", 1) < MODEL_VERSION, **jm_kwargs)
+                                          gnn_type=param.get("gnn_type", "gat"), **agent_kwargs)
             # preTrained weights directory
-            t_ppo_agent.load(os.path.join(models_dir, m))
+            t_ppo_agent.load(os.path.join(models_dir, m), strict=True)
 
             start_time = time.time()
 

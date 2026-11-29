@@ -56,9 +56,9 @@ def solve_batching(instance, time_limit=30.0, workers=8, seed=0):
         if not eligible:
             raise ValueError(f"Family {members} has no common eligible machine")
         n = len(members)
-        # x[i][b]: member i in batch b (only b <= i)
-        x = [[model.new_bool_var(f"x_{members[i]}_{members[b]}") if b <= i else None
-              for b in range(n)] for i in range(n)]
+        # x[i][b]: member i in batch b (only b <= i) — triangular, row i has i+1 entries
+        x = [[model.new_bool_var(f"x_{members[i]}_{members[b]}") for b in range(i + 1)]
+             for i in range(n)]
         for i in range(n):
             model.add_exactly_one(x[i][b] for b in range(i + 1))                      # (B1)
         for b in range(n):
@@ -128,8 +128,8 @@ def solve_batching(instance, time_limit=30.0, workers=8, seed=0):
                 o = members[i]
                 schedule.append({
                     "job": op_job[o],
-                    "operation": op_kappa[o] - 1,
-                    "op_id": o,
+                    "operation": o,
+                    "position": op_kappa[o] - 1,
                     "family": instance["family"][o],
                     "batch": batch_id,
                     "machine": mu,
@@ -137,7 +137,7 @@ def solve_batching(instance, time_limit=30.0, workers=8, seed=0):
                     "end": solver.value(end),
                 })
         batch_id += 1
-    schedule.sort(key=lambda e: (e["job"], e["operation"]))
+    schedule.sort(key=lambda e: (e["job"], e["position"]))
 
     return {
         "status": status_name,
@@ -156,7 +156,7 @@ def check_schedule(instance, schedule):
     jobs, ops = instance["jobs"], instance["operations"]
     family, caps, delta = instance["family"], instance["capacities"], instance["delta"]
     errors = []
-    by_op = {e["op_id"]: e for e in schedule}
+    by_op = {e["operation"]: e for e in schedule}
     if sorted(by_op) != list(range(len(ops))):
         errors.append("not every operation is scheduled exactly once")
         return errors
@@ -165,7 +165,7 @@ def check_schedule(instance, schedule):
     for e in schedule:
         batches.setdefault(e["batch"], []).append(e)
     for bid, members in batches.items():
-        ids = [e["op_id"] for e in members]
+        ids = [e["operation"] for e in members]
         fams = {family[o] for o in ids}
         mu = {e["machine"] for e in members}
         starts = {e["start"] for e in members}
@@ -174,7 +174,7 @@ def check_schedule(instance, schedule):
             errors.append(f"batch {bid}: mixed or missing family {fams}")
         if len(ids) > 1 and len(ids) > caps[family[ids[0]]]:
             errors.append(f"batch {bid}: capacity exceeded")
-        kappas = [e["operation"] for e in members]
+        kappas = [e["position"] for e in members]
         if max(kappas) - min(kappas) > delta:
             errors.append(f"batch {bid}: order difference {max(kappas) - min(kappas)} > {delta}")
         if len({e["job"] for e in members}) != len(members):

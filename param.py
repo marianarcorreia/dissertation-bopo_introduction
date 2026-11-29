@@ -359,11 +359,13 @@ def tune_representation(rep: str, args: argparse.Namespace) -> Dict:
         if summary.get("run_dir") and summary.get("best_model_path") and not args.smoke:
             try:
                 models_file = os.path.join(os.path.dirname(summary["best_model_path"]), "model_params.json")
+                folder = ("data/batching/batching_test_split.json"
+                          if rep in BATCHING_REPRESENTATIONS else "val/instances")
                 report = run_metrics(metrics_args([
                     "--run-name", f"optuna_{rep}_trial_{trial.number}",
                     "--models-file", models_file, 
                     "--results", summary["run_dir"],
-                    "--folders", "val/instances",
+                    "--folders", folder,
                     "--no-representation",
                 ]))
                 result = report["results"][0]["summary"]

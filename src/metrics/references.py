@@ -86,7 +86,7 @@ def _solve_one(args):
     if status not in ("OPTIMAL", "FEASIBLE"):
         return out_path, status, None
     final_schedule = [{
-        "job": int(e["job_id"]), "operation": int(e["task_id"]), "machine": int(e["machine"]),
+        "job": int(e["job_id"]), "position": int(e["task_id"]), "machine": int(e["machine"]),
         # solve_fjsp returns datetime.fromtimestamp(t); .timestamp() undoes it exactly
         "start": round(e["start"].timestamp()), "end": round(e["end"].timestamp()),
     } for e in schedule]

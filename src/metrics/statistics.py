@@ -10,7 +10,7 @@ compare_unpaired() - two samples on DIFFERENT instances: Mann-Whitney U and Clif
 required_sample_size() - instances needed to detect a given paired effect size.
 """
 import math
-
+from typing import Any, cast
 import numpy as np
 from scipy import stats
 
@@ -43,7 +43,7 @@ def describe(values, confidence=0.95):
     }
 
 
-def compare(a, b, alpha=0.05):
+def compare(a, b, alpha=0.05) -> dict[str, Any]:
     """Paired comparison of a vs b (same instances, same order). Negative mean_diff /
     effect sizes mean a is lower (better, for makespan or relative error)."""
     pairs = [(float(x), float(y)) for x, y in zip(a, b)
@@ -57,7 +57,7 @@ def compare(a, b, alpha=0.05):
     sd = float(d.std(ddof=1))
     nonzero = d[d != 0]
     if len(nonzero) > 0:
-        w = stats.wilcoxon(x, y, zero_method="wilcox")
+        w = cast(Any, stats.wilcoxon(x, y, zero_method="wilcox"))
         p_value = float(w.pvalue)
         ranks = stats.rankdata(np.abs(nonzero))
         r_plus = float(ranks[nonzero > 0].sum())
@@ -78,7 +78,7 @@ def compare(a, b, alpha=0.05):
     }
 
 
-def compare_unpaired(a, b, alpha=0.05):
+def compare_unpaired(a, b, alpha=0.05) -> dict[str, Any]:
     """Comparison of a vs b when they were NOT measured on the same instances (e.g. two
     constraint branches with different instance sets): Mann-Whitney U test and Cliff's
     delta, P(a > b) - P(a < b) over all cross pairs, in [-1, 1] (negative = a lower)."""
@@ -88,7 +88,7 @@ def compare_unpaired(a, b, alpha=0.05):
     if np.all(x == x[0]) and np.all(y == y[0]) and x[0] == y[0]:
         p_value = 1.0
     else:
-        p_value = float(stats.mannwhitneyu(x, y, alternative="two-sided").pvalue)
+        p_value = float(cast(Any, stats.mannwhitneyu(x, y, alternative="two-sided")).pvalue)
     diff = x[:, None] - y[None, :]
     return {
         "n_a": len(x),

@@ -2,11 +2,12 @@
 import os
 import sys
 import argparse
+import json
 if __package__ is None or __package__ == "":
     sys.path.append(os.path.dirname(__file__))
 from datetime import datetime
 
-from src.train import train, expand_representations, REPRESENTATION_CHOICES, JM_DESIGN_CHOICES
+from src.train import train, expand_representations, REPRESENTATION_CHOICES, JM_DESIGN_CHOICES, BATCHING_REPRESENTATIONS
 from src.utils import open_dashboard
 
 
@@ -23,7 +24,7 @@ def parse_args():
     parser.add_argument(
         "--mode",
         default="train",
-        choices=["train", "test", "optuna"],
+        choices=["train", "test", "train_test","optuna"],
         help="Mode to run: 'train' (BOPO training), 'test' (evaluate saved models in --models-file "
              "against --source-folder/--folders), 'optuna' (hyperparameter tuning per representation).",
     )
@@ -51,7 +52,7 @@ def parse_args():
     parser.add_argument(
         "--max-episodes",
         type=int,
-        default=100,
+        default=350,
         help="[train] Number of BOPO training steps. [optuna] Training steps per trial.",
     )
     parser.add_argument(
@@ -64,7 +65,7 @@ def parse_args():
     )
     parser.add_argument(
         "--jm-design",
-        default="auto",
+        default="edges",
         choices=list(JM_DESIGN_CHOICES),
         help="[train/optuna] Job-machine action edges of the ojm-based representations: 'auto' "
              "(default: 'edges' for ojm and the batching ones, 'baseline' for oo/om), 'baseline' "
@@ -127,19 +128,63 @@ def parse_args():
     return parser.parse_args()
 
 
+CANDIDATE_PARAMS = os.path.join("candidate_models", "model_params.json")
+
+def load_candidates():
+    try:
+        with open(CANDIDATE_PARAMS, "r") as f:
+            return json.load(f)
+    except FileNotFoundError:
+        return []
+    
 def run_train(args):
     reps = _resolve_representations(args.representation)
     seeds = args.seeds if args.seeds else [None]
     multi = len(reps) > 1
+    trained = []
     for seed in seeds:
         for rep in reps:
             run_name = f"{args.run_name}_{rep}" if multi else args.run_name
             if seed is not None:
                 run_name += f"_s{seed}"
             print(f"[MAIN] Training representation={rep} | seed={seed} | run_name={run_name} | gnn_type={args.gnn_type}")
-            train(run_name=run_name, representation=rep, max_episodes=args.max_episodes, gnn_type=args.gnn_type,
-                  jm_design=args.jm_design, seed=seed)
+            summary = train(run_name=run_name, representation=rep, max_episodes=args.max_episodes,
+                            gnn_type=args.gnn_type, jm_design=args.jm_design, seed=seed)
+            trained.append((run_name, rep, summary))
+    return trained
 
+
+def _candidate_entry(model_path):
+    """The candidate_models/model_params.json entry of the checkpoint this run saved (read from
+    the run's own summary, so a parallel run appending to the shared file cannot be picked up)."""
+    name = os.path.basename(model_path)
+    matches = [m for m in load_candidates() if m["name"] == name]
+    return matches[-1] if matches else None
+
+
+# --source-folder/--folders defaults: val/instances is the validation set the best checkpoint is
+# selected on (src/utils/validation_utils.py), so testing on it would be optimistically biased
+DEFAULT_TEST_SOURCE = ("val", "instances")
+
+
+def _check_train_test_folders(args):
+    if (args.source_folder, args.folders) == DEFAULT_TEST_SOURCE:
+        raise SystemExit(
+            "[MAIN] train_test: --source-folder/--folders default to val/instances, the validation "
+            "instances the best checkpoint is selected on. Pass a held-out folder instead (e.g. a "
+            "benchmark folder for FJSP, a folder of batching .json instances for ojmb_*). "
+            "train() already writes the held-out split's gaps to <run_dir>/test_metrics.json.")
+    reps = _resolve_representations(args.representation)
+    batching = [r for r in reps if r in BATCHING_REPRESENTATIONS]
+    if batching:
+        has_json = any(f.lower().endswith(".json")
+                       for sub in args.folders.split(",") if sub.strip()
+                       for f in (os.listdir(os.path.join(args.source_folder, sub.strip()))
+                                 if os.path.isdir(os.path.join(args.source_folder, sub.strip())) else []))
+        if not has_json:
+            raise SystemExit(f"[MAIN] train_test: {batching} only run on batching (.json) instances, "
+                             f"and {args.source_folder}/{{{args.folders}}} has none - test.py would skip "
+                             "every file and report nothing.")
 
 def run_test(args):
     import test as test_cli  # sibling test.py, resolved via this script's own directory on sys.path
@@ -153,6 +198,27 @@ def run_test(args):
         workers=args.workers,
     )
 
+def run_train_test(args):
+    _check_train_test_folders(args)  # before training, so a bad test setup fails in seconds, not hours
+    trained = run_train(args)
+    for run_name, rep, summary in trained:
+        path = (summary or {}).get("best_model_path")
+        best = _candidate_entry(path) if path else None
+        if best is None:
+            print(f"[MAIN] {run_name}: no checkpoint improved validation - skipping test.")
+            continue
+
+        models_file = os.path.join("candidate_models", f"_train_test_{run_name}.json")
+        with open(models_file, "w") as f:
+            json.dump([best], f)
+        test_args = argparse.Namespace(**vars(args))
+        test_args.run_name = f"{run_name}_test"
+        test_args.models_file = models_file
+        print(f"[MAIN] Testing {run_name} best checkpoint {best['name']} -> run_name={test_args.run_name}")
+        try:
+            run_test(test_args)
+        finally:
+            os.remove(models_file)
 
 def run_optuna(args):
     import param as param_cli  # sibling param.py
@@ -174,7 +240,8 @@ def run_optuna(args):
     param_cli.run_tuning(optuna_args)
 
 
-_DISPATCH = {"train": run_train, "test": run_test, "optuna": run_optuna}
+
+_DISPATCH = {"train": run_train, "test": run_test, "train_test": run_train_test, "optuna": run_optuna}
 
 
 if __name__ == "__main__":
@@ -183,9 +250,8 @@ if __name__ == "__main__":
     print(f"[MAIN] Run started at {datetime.now().strftime('%Y-%m-%d %H:%M:%S')}")
     print(f"[MAIN] mode={args.mode}")
     print(f"[MAIN] run_name={args.run_name}")
-    if args.mode in ("train", "optuna"):
+    if args.mode in ("train", "train_test","optuna"):
         print(f"[MAIN] representation(s)={_resolve_representations(args.representation)}")
-    if args.mode in ("train", "optuna"):
         print(f"[MAIN] gnn_type={args.gnn_type}")
     print("=" * 60)
 

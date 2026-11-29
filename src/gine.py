@@ -23,9 +23,11 @@ class GINEConvSafe(GINEConv):
 
 #GIN
 class GINModel(torch.nn.Module):
-    def __init__(self, hidden_channels, out_channels, num_layers = 2, heads = 2, edge_dim = 5):
+    def __init__(self, hidden_channels, out_channels, num_layers = 2, heads = 2, edge_dim = 5, legacy=False):
         super().__init__()
-        self.lin1 = Linear(-1, 8) #camada linear inicial, -1 porque significa que se infere automaticamente o tamanho de entrada, e 8 apenas pq dava.
+        self.legacy = legacy
+        in_dim = 8 if legacy else hidden_channels
+        self.lin1 = Linear(-1, in_dim) #camada linear inicial (-1: tamanho de entrada inferido); 8 só nos checkpoints legacy (model_version < 3)
         self.tanh = nn.Tanh() #função de ativação
         self.num_layers = num_layers
 
@@ -43,7 +45,6 @@ class GINModel(torch.nn.Module):
         #das arestas para a dimensão dos nós antes de as somar às mensagens.
         self.convs = torch.nn.ModuleList()
         self.norms = torch.nn.ModuleList()
-        in_dim = 8
         for _ in range(num_layers):
             mlp = nn.Sequential(
                 nn.Linear(in_dim, width),

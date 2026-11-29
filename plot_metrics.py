@@ -55,15 +55,17 @@ def color_of(name, highlight):
     return HIGHLIGHT_COLORS[highlight.index(name)] if name in highlight else MUTED
 
 def stat(folder, name, metric):
-    return folder["summaries"][name]["metrics"].get(metric, {})
+    return folder["summaries"].get(name, {}).get("metrics", {}).get(metric, {})
 
 def short(folder):
     return folder.split("/")[-1]
 
 def best_first(folder, names, metric):
-    # matplotlib draws y=0 at the bottom, so the best model goes last (on top)
-    key = lambda n: stat(folder, n, metric).get("mean") or 0
-    return sorted(names, key=key, reverse=BETTER.get(metric) != "higher")
+    lower = BETTER.get(metric) != "higher"
+    def key(n):
+        v = stat(folder, n, metric).get("mean")  # stat() returns the metric's summary dict ({} if missing)
+        return (float("inf") if lower else float("-inf")) if v is None else v
+    return sorted(names, key=key, reverse=lower)
 
 
 def plot_forest(folders, names, metric, highlight, path):
@@ -162,7 +164,6 @@ def main(argv=None):
     by = {f["folder"]: f for f in folders}
     out = args.output_dir or os.path.splitext(args.comparison)[0] + "_plots"
     os.makedirs(out, exist_ok=True)
-    m = args.metric
 
     metrics = ALL_METRICS if args.metric == "all" else [args.metric]
     for m in metrics:
@@ -171,12 +172,6 @@ def main(argv=None):
         if args.box_folder in by:
             plot_tradeoff(by[args.box_folder], names, m, args.highlight, os.path.join(out, f"tradeoff_{m}.png"))
             plot_box(systems, by[args.box_folder], m, args.highlight, os.path.join(out, f"box_{m}.png"))
-
-    plot_forest(folders, names, m, args.highlight, os.path.join(out, f"forest_{m}.png"))
-    plot_generalization(folders, names, m, args.highlight, os.path.join(out, f"generalization_{m}.png"))
-    if args.box_folder in by:
-        plot_tradeoff(by[args.box_folder], names, m, args.highlight, os.path.join(out, f"tradeoff_{m}.png"))
-        plot_box(systems, by[args.box_folder], m, args.highlight, os.path.join(out, f"box_{m}.png"))
 
 
 if __name__ == "__main__":

@@ -71,6 +71,13 @@ class _FJSPBatchEnv(FJSSPEnv):
     BATCH_SIZE_COLUMN = False  # v2: 6th action-edge column = operations the action dispatches
     EDGE_DIM = EDGE_DIM  # attributed edge width, read by src/bopo.py:BOPO (6 with the size column)
 
+    def __init__(self, instances, mask_option=1, sel_k=1, jm_design="edges"):
+        if jm_design not in ("edges", "attn"):
+            raise ValueError(
+                f"{type(self).__name__}: jm_design={jm_design!r} - batching representations need "
+                "'edges' or 'attn' ('baseline' never rebuilds the action edges, so batch time, batch "
+                "size and wait features would not be shown)")
+        super().__init__(instances, mask_option, sel_k, jm_design)
     # ------------------------------------------------------------------ instance / graph
     def generate_instance(self, instance):
         super().generate_instance(instance)
@@ -79,6 +86,11 @@ class _FJSPBatchEnv(FJSSPEnv):
         self.capacities = list(instance.get("capacities", []))
         self.delta = int(instance.get("delta", 2))
         self.num_families = len(self.capacities)
+        if max(self.capacities, default=1) > self.B_MAX:
+            # normalize_state scales B_f, pi_j and batch sizes by B_MAX; a larger capacity
+            # would give inputs above 1 that no trained model has seen
+            raise ValueError(f"instance capacity {max(self.capacities)} > B_MAX={self.B_MAX}: "
+                             "raise _FJSPBatchEnv.B_MAX (and retrain)")
 
         self.op_job = [0] * n_ops
         self.op_kappa = [0] * n_ops  # 0-based position in the job
@@ -93,6 +105,8 @@ class _FJSPBatchEnv(FJSSPEnv):
             [m for m in range(self.num_machines) if all(ops[o][m] > 0 for o in members)]
             for members in self.fam_members
         ]
+        self.job_done = [False] * self.num_jobs
+        self.fam_remaining = [len(m) for m in self.fam_members]
         # p_bar[f][m]: longest member time on m = batch processing time upper bound
         self.fam_pbar_mach = [
             [max(ops[o][m] for o in members) if m in self.fam_machines[f] else 0 for m in range(self.num_machines)]
@@ -189,8 +203,6 @@ class _FJSPBatchEnv(FJSSPEnv):
     def reset(self, sel_index=None):
         self.schedule = []
         self.num_batches = 0
-        self.job_done = None  # set once the instance is known (see calculate_next_state)
-        self.fam_remaining = None  # unscheduled members per family, set in calculate_next_state
         return super().reset(sel_index)
 
     def _done(self, j):
@@ -242,9 +254,9 @@ class _FJSPBatchEnv(FJSSPEnv):
         return float(self.job_start_machines[j].min())
 
     def _ready_partners(self, j, cands=None, start=None):
-        """Jobs that the batch rule (_batch_members) would add if job j were dispatched at
-        its earliest start: same family, within delta positions, a shared eligible
-        machine, and ready by then. Capped at B_f - 1."""
+        """Exactly the partners _batch_members adds when job j is dispatched at its earliest
+        start (best machine among those reaching that start); capacity and the spread of the
+        whole batch are therefore included."""
         o = self.current_operations[j]
         f = self.family[o]
         if f < 0:
@@ -253,12 +265,8 @@ class _FJSPBatchEnv(FJSSPEnv):
             cands = self._family_candidates()
         if start is None:
             start = self._earliest_start(j)
-        count = 0
-        for ready, j2, o2, k in cands.get(f, ()):
-            if (j2 != j and ready <= start and abs(k - self.op_kappa[o]) <= self.delta
-                    and self.op_elig[o] & self.op_elig[o2]):
-                count += 1
-        return min(count, self.capacities[f] - 1)
+        machines = [m for m in range(self.num_machines) if float(self.job_start_machines[j, m]) == start]
+        return max(len(self._batch_members(j, m, start, cands)) - 1 for m in machines)
 
     def _refresh_jm_edges(self):
         """Action-edge features of FJSSPEnv._refresh_jm_edges, except that for the node and
@@ -356,7 +364,7 @@ class _FJSPBatchEnv(FJSSPEnv):
         if ('job', 'exec', 'machine') in self.state.edge_types:
             self.state['job', 'exec', 'machine'].edge_index = store.edge_index.flip(0)
             self.state['job', 'exec', 'machine'].edge_attr = store.edge_attr.clone()
-
+    #the one machine that finishes earlier is the one who will be chosed
     def _batch_aware_mask(self):
         """Per job, keep the sel_k machines with the earliest completion of the BATCH the action
         dispatches (earliest start with mask_option 0, where the batch changes nothing)."""
@@ -482,9 +490,6 @@ class _FJSPBatchEnv(FJSSPEnv):
                 dtype=store.edge_attr.dtype)
 
     def calculate_next_state(self):
-        if self.job_done is None:
-            self.job_done = [False] * self.num_jobs
-            self.fam_remaining = [len(m) for m in self.fam_members]
         super().calculate_next_state()
         if self.BATCH_REP == "base":
             return
@@ -558,7 +563,7 @@ class _FJSPBatchEnv(FJSSPEnv):
             if self.family[o] >= 0:
                 self.fam_remaining[self.family[o]] -= 1
             self.schedule.append({
-                "job": j, "operation": self.op_kappa[o], "op_id": o, "family": self.family[o],
+                "job": j, "operation": o, "position": self.op_kappa[o], "family": self.family[o],
                 "batch": batch_id, "machine": sel_mach, "start": start, "end": end,
             })
             self.operations_ends[j] = end
@@ -648,8 +653,11 @@ class _FJSPBatchEnv(FJSSPEnv):
         elif self.BATCH_REP == "edge":
             drop(('operation', 'batch', 'operation'))
         self.state = remove_operation_nodes(self.state, nodes)
+    
+    B_MAX = 3.0
 
     def normalize_state(self, state):
+        raw = state
         state = super().normalize_state(state)
         edge_types = ()
         if self.BATCH_REP == "node":
@@ -659,7 +667,24 @@ class _FJSPBatchEnv(FJSSPEnv):
             edge_types = (('operation', 'batch', 'operation'),)
         for et in edge_types:
             state[et].edge_attr = normalize_columns(state[et].edge_attr)
-        if self.EDGE_DIM > EDGE_DIM:  # v2: every attributed relation to the width of the action edges
+        # counts and capacities on a fixed scale (overwrite the per-graph min-max columns), so
+        # "batch of 2" or "capacity 3" mean the same in every state; the baseline has none
+        if self.BATCH_REP != "base":
+            jx, nx = raw["job"].x, state["job"].x
+            nx[:, 4] = 2 * jx[:, 4] - 1 #in-family flag
+            nx[:, 5] = 2 * jx[:, 5]/ self.B_MAX - 1 #B_f
+            nx[:, 6] = 2 * jx[:, 6]/ (self.B_MAX - 1) - 1 #pi_j in [0, B_max -1]
+            if self.BATCH_REP == "node":
+                fx, nf = raw["family"].x, state["family"].x
+                nf[:, 0] = 2 * fx[:, 0] / self.B_MAX - 1
+                nf[:, [2, 3, 5]] = 2 * fx[:, [2, 3, 5]].clamp(0, 1) - 1
+                nf[:, 4] = 2 * (fx[:, 4] / 1.5).clamp(0, 1) - 1  # spread/Delta reaches 3/2 (family_span=3)
+            if self.BATCH_SIZE_COLUMN:
+                for et in (('machine', 'exec', 'job'), ('job', 'exec', 'machine')):
+                    if et in state.edge_types:
+                        state[et].edge_attr[:, 5] = 2 * raw[et].edge_attr[:, 5] / self.B_MAX - 1
+        # v2: every attributed relation to the width of the action edges (GNN edge_dim=6)
+        if self.EDGE_DIM > EDGE_DIM:
             for et in state.edge_types:
                 attr = state[et].get("edge_attr")
                 if attr is not None and attr.shape[1] < self.EDGE_DIM:
@@ -685,7 +710,10 @@ class FJSPBatchBaseEnv(_FJSPBatchEnv):
 
 class _V2:
     """v2: wait actions, batch-aware mask and the batch size (operations the action dispatches)
-    as a 6th action-edge column - 0 for the baseline, which stays blind to batching."""
+    as a 6th action-edge column. All v2 representations share this action space; the baseline's
+    graph features carry no batching information (its 6th column is constant), but its action
+    set does: the mask keeps the best *batch* machine and wait twins exist only where a partner
+    will arrive."""
     WAIT_ACTION = True
     BATCH_AWARE_MASK = True
     BATCH_SIZE_COLUMN = True
@@ -701,8 +729,7 @@ class FJSPBatchEdgeV2Env(_V2, FJSPBatchEdgeEnv):
 
 
 class FJSPBatchBaseV2Env(_V2, FJSPBatchBaseEnv):
-    """Baseline, v2 (the same action space as the other v2 representations)."""
-
+    """Baseline, v2: batching-free graph features, batching-aware action space (see _V2)."""
 
 class FJSPBatchFeatV2Env(_V2, _FJSPBatchEnv):
     """Representation C, v2: the batching constraint as features of the existing node and

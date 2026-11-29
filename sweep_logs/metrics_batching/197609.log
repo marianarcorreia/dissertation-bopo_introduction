@@ -1,0 +1,14 @@
+C:\Users\maria\AppData\Local\Programs\Python\Python311\Lib\site-packages\torch\jit\_script.py:1491: FutureWarning: `torch.jit.script` is deprecated. Please switch to `torch.compile` or `torch.export`.
+  warnings.warn(
+usage: run_metrics.py [-h] [--run-name RUN_NAME] [--label LABEL]
+                      [--models-file MODELS_FILE] [--models [MODELS ...]]
+                      [--folders FOLDERS [FOLDERS ...]]
+                      [--in-distribution-folder IN_DISTRIBUTION_FOLDER]
+                      [--results RESULTS [RESULTS ...]]
+                      [--train-jobs TRAIN_JOBS TRAIN_JOBS]
+                      [--train-machines TRAIN_MACHINES TRAIN_MACHINES]
+                      [--limit LIMIT] [--no-representation]
+                      [--solve-missing-references]
+                      [--solve-workers SOLVE_WORKERS]
+                      [--output-dir OUTPUT_DIR]
+run_metrics.py: error: argument --results: expected at least one argument

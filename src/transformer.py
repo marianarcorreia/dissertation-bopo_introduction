@@ -32,9 +32,10 @@ class TransformerConvSafe(TransformerConv):
 #Transformer (graph transformer - atenção multi-cabeça no estilo query/key/value, com
 #as edge features somadas diretamente aos vetores de key/value antes do score de atenção)
 class TransformerModel(torch.nn.Module):
-    def __init__(self, hidden_channels, out_channels, num_layers = 2, heads = 2, edge_dim = 5):
+    def __init__(self, hidden_channels, out_channels, num_layers = 2, heads = 2, edge_dim = 5, legacy=False):
         super().__init__()
-        self.lin1 = Linear(-1, 8) #camada linear inicial, -1 porque significa que se infere automaticamente o tamanho de entrada, e 8 apenas pq dava.
+        self.legacy = legacy
+        self.lin1 = Linear(-1, 8 if legacy else hidden_channels) #camada linear inicial (-1: tamanho de entrada inferido); 8 só nos checkpoints legacy (model_version < 3)
         self.tanh = nn.Tanh() #função de ativação
         self.num_layers = num_layers
 
@@ -48,10 +49,11 @@ class TransformerModel(torch.nn.Module):
 
     def forward(self, x, edge_index, edge_attr_dict):
         _dbg(3, f"  Transformer.forward | x.shape={x.shape}")
-        x = self.lin1(x) #features projetadas para a dimensão 8
-        x = self.tanh(x) #função de ativação - introduz não linearidade e mantem valores entre -1 e 1
-        for conv in self.convs:
+        x = self.tanh(self.lin1(x)) #função de ativação - introduz não linearidade e mantem valores entre -1 e 1
+        for i, conv in enumerate(self.convs):
             x = conv(x, edge_index, edge_attr_dict)
+            if not self.legacy and i < len(self.convs) - 1:
+                x = self.tanh(x) #camadas intermédias com ativação tanh, a última não tem para não limitar a amplitude do embedding final
         #ativação final - após todas as camadas de conv. Embeding adequados para serem usados pelo ator.
         x = self.tanh(x)
         _dbg(3, f"  Transformer.forward done | out.shape={x.shape}")
