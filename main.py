@@ -65,7 +65,7 @@ def parse_args():
     )
     parser.add_argument(
         "--jm-design",
-        default="edges",
+        default="auto",
         choices=list(JM_DESIGN_CHOICES),
         help="[train/optuna] Job-machine action edges of the ojm-based representations: 'auto' "
              "(default: 'edges' for ojm and the batching ones, 'baseline' for oo/om), 'baseline' "
@@ -108,7 +108,7 @@ def parse_args():
                                help="[optuna] Force-regenerate the fixed validation/test split "
                                     "at --validation-size. Only do this deliberately - it makes "
                                     "prior runs/trials incomparable to ones made after a rebuild.")
-    optuna_group.add_argument("--sampler-seed", type=int, default=42,
+    optuna_group.add_argument("--sampler-seed", type=int, default=42, 
                                help="[optuna] Seed for the Optuna TPE sampler.")
     optuna_group.add_argument("--storage", default=None,
                                help="[optuna] Optuna storage URL, e.g. sqlite:///optuna.db, or a bare "
